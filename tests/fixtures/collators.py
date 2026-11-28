@@ -69,7 +69,53 @@ class SetCodec:
         return value
 
 
+class BlobCodec:
+    """Keeps a document's bytes together in one binary part, as a codec for tensors might.
+
+    Everything else, and every record and collection, goes to the json codec.
+    """
+
+    def __init__(self) -> None:
+        self.json = JsonCodec()
+
+    def encode(self, value: Any) -> Any:
+        return self.json.encode(value)
+
+    def decode(self, value: Any) -> Any:
+        return self.json.decode(value)
+
+    def encode_document(self, document: Any) -> tuple[Any, list[bytes]]:
+        blob = bytearray()
+
+        def tagged(value: Any) -> Any:
+            if isinstance(value, bytes):
+                blob.extend(value)
+                return {"__blob__": [len(blob) - len(value), len(value)]}
+            if isinstance(value, dict):
+                return {key: tagged(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [tagged(item) for item in value]
+            return value
+
+        value = self.json.encode(tagged(document))
+        return value, [bytes(blob)] if blob else []
+
+    def decode_document(self, value: Any, parts: Sequence[bytes]) -> Any:
+        def restored(value: Any) -> Any:
+            if isinstance(value, dict):
+                if set(value) == {"__blob__"}:
+                    start, length = value["__blob__"]
+                    return parts[0][start : start + length] if length else b""
+                return {key: restored(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [restored(item) for item in value]
+            return value
+
+        return restored(self.json.decode(value))
+
+
 def register_components() -> None:
     """What a downstream project's register_components does: register its components."""
     collators.register("pad", Pad)
     codecs.register("sets", SetCodec)
+    codecs.register("blobs", BlobCodec)

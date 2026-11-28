@@ -513,8 +513,13 @@ The **`checkpoint`** stage saves the run, as the document
 `checkpoints/<stage>`: the state of every component with `export_state()`,
 the controller's, and the run context's (its counters, running time,
 published values and decision log). What each component saves is its own
-business; the store's codec writes it. Checkpoints are taken between stages, never in the
-middle of an episode:
+business; the store's codec writes it. A codec can keep large binary
+state, such as a model's weights, as raw bytes in files beside the
+checkpoint (see [Data: binary parts](data.md#binary-parts)). Give the run a
+store with that codec, `output=RecordStore("runs/baseline",
+codec="tensors")`, and give `Runner.resume` one too: a directory alone is
+opened with the `"json"` codec. Checkpoints are taken between stages, never
+in the middle of an episode:
 
 ```yaml
 - stage: checkpoint

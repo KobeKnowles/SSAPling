@@ -19,6 +19,7 @@ area guides have the details.
 | Model | `models` | `act` | [Models](models.md) |
 | Sampler | `samplers` | `draw(seed=...)` | [Data: samplers](data.md#samplers) |
 | Collator | `collators` | a call that turns a list of items into a batch | [Data: batching](data.md#batching) |
+| Codec | `codecs` | `encode`, `decode` | [Data: codecs](data.md#codecs) |
 | Measurement | `measurements` | a function of a `Trial` | [Evaluate: measurements](evaluate.md#measurements) |
 | Aggregator | `aggregators` | a function of a list of values | [Evaluate: aggregation](evaluate.md#aggregation) |
 | Assessment | `assessments` | `async run(model, *, run_id, seed, model_info=None)` | [Evaluate: assessments](evaluate.md#assessments) |
@@ -69,7 +70,8 @@ thread so it does not hold up the rest (see
 [Interaction: settings](interaction.md#settings)).
 
 **State.** A component whose state should survive a checkpoint has
-`export_state()`, returning plain data, and `restore_state(state)`. Without
+`export_state()`, returning plain data or data the store's codec can
+save, and `restore_state(state)`. Without
 them it starts afresh when a run resumes, and a warning names it.
 
 ## Tasks
@@ -125,7 +127,7 @@ there is no environment.
 
 - [ ] A model that learns lists `learning_operations` and has `learn(operation, **payload)`, returning statistics, which are published.
 - [ ] It lists the learning `signals` it takes, such as `{"supervision"}` or `{"reward"}`. Only those reach it; teacher feedback never becomes a reward unless the model asks for feedback and treats it as one.
-- [ ] Its parameters or memory survive a checkpoint through `export_state`/`restore_state`. For large weights, save them to a file of your own and return the path: a checkpoint is a document, and nothing in a store is overwritten, so use a new file each time.
+- [ ] Its parameters or memory survive a checkpoint through `export_state`/`restore_state`. For large weights, return the tensors or bytes themselves, and run with a store whose codec keeps them as [binary parts](data.md#binary-parts). You write that codec. The checkpoint then holds the weights as raw bytes in a file of their own, not as base64.
 
 Optional: `perceive`, `poll` and `advance` for a model that takes its own
 time; a `key=None` parameter for one model serving several participants or
@@ -158,6 +160,13 @@ of what it accepts.
   items, returning a batch, such as padded tensors. To collate in worker
   processes, give it as a registered name, which each worker builds again
   after running your `register_components`.
+- **A codec** has `encode(value)`, returning JSON-ready values, and
+  `decode(value)`, returning what `encode` was given. It usually tags its
+  own types, as in `{"__ndarray__": ...}`, and passes the rest to
+  `JsonCodec`. Optional `encode_document` and `decode_document` keep a
+  document's large values as [binary parts](data.md#binary-parts). Keep it
+  registered for as long as its files are read, and give a changed format a
+  new name.
 
 ## Changing SSAPling's defaults
 
