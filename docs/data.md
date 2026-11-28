@@ -17,7 +17,7 @@ know what a problem means, how it is scored, or how a model encodes it.
 | [Datasets and streams](#datasets-and-streams) | A collection is a tuple, the remainder an iterator: both iterate the same way. |
 | [Provenance](#provenance) | Where an item came from, in plain values: enough to trace it or make it again. |
 | [Storage](#storage) | `RecordStore`: records written step by step and collections saved, as JSON-lines files. |
-| [Codecs](#codecs) | How payloads are written: plain values by default, your own codec for anything else. |
+| [Codecs](#codecs) | How payloads are written: plain values by default, your own codec for anything else, binary parts for large values. |
 | [Batching](#batching) | `batches(items, collate, ...)`, with collation optionally in worker processes. |
 
 ## Records
@@ -440,11 +440,12 @@ store.record_ids()                         # every record's id, sorted
 
 ```text
 runs/baseline/
-    manifest.json                  {"format": "ssapling-store", "version": 1}
+    manifest.json                  {"format": "ssapling-store", "version": 1}, or 2 with binary parts
     records/<record id>.jsonl      a header line, one line per step, a summary line
     records/<record id>.jsonl.gz   the same, compressed, with compress=True, once finished
     collections/<name>.jsonl       a header line, one line per item
     documents/<name>.jsonl         a header line, then the document
+    documents/<name>.parts/        the document's binary parts, if its codec makes any
 ```
 
 - **Every line is written as it happens**, so a record survives an
@@ -470,6 +471,12 @@ runs/baseline/
   the directory is and its layout version; a newer version, or a non-empty
   directory that is not a store, is refused. Each record's header holds its
   record schema version.
+- **The layout version is 1 or 2.** A store is version 1 until a document
+  is first saved with a codec that has `encode_document`, whether or not it
+  returns any [binary parts](#binary-parts), and version 2 from then on.
+  This SSAPling reads both (`STORE_VERSION` is 2). SSAPling 0.1.0 reads
+  version 1 only, and refuses a version 2 store with a `StoreError` that
+  says to upgrade.
 
 ### Saving and loading collections
 
@@ -500,6 +507,12 @@ payloads the codec can encode: assessment results (see
 checkpoints (see [Train](train.md#the-output)). A saved name is never
 overwritten, and loading a name that was never saved raises
 `UnknownDocumentError`.
+
+A document is written as one JSON line, so with the `"json"` codec any
+`bytes` in it are written as base64. For a document with large binary
+values, such as a checkpoint of a model's weights, use a codec that keeps
+them as [binary parts](#binary-parts): `save_document` and `load_document`
+are called the same way.
 
 ## Codecs
 
@@ -536,6 +549,118 @@ class ArrayCodec:
 r.codecs.register("arrays", ArrayCodec)
 store = RecordStore("runs/baseline", codec="arrays")
 ```
+
+### Binary parts
+
+Base64 makes binary data a third larger, and a value inside a JSON line is
+held in memory several times over while it is written and read. That is
+fine for a small array in a record, and costly for a checkpoint of a
+model's weights. So a codec may keep a **document's** large binary values
+out of its JSON, as **binary parts**, or parts for short: raw bytes that
+the store writes to files of their own.
+
+Such a codec has two more methods, which the store uses for documents in
+place of `encode` and `decode`:
+
+| Method | Is given | Returns |
+| --- | --- | --- |
+| `encode_document(document)` | The whole document. | A pair: the JSON-ready value, and the parts, a list or tuple of `bytes`, `bytearray` or `memoryview` objects. |
+| `decode_document(value, parts)` | The value, and the parts as `bytes`, in the same order. | The document. |
+
+- A codec needs both methods or neither: a store refuses, with a
+  `TypeError`, a codec that has only one.
+- Records and collections always use `encode` and `decode`, so the codec
+  still needs them.
+- `encode_document` is given every document the store saves, a run's
+  settings and results as well as its checkpoints, so it returns no parts
+  for a document with nothing to keep that way.
+- The value it returns is written as it is, without `encode`, so it must be
+  JSON-ready already.
+
+The codec decides which values become parts, how many parts there are, and
+how the value refers to them. The store never looks inside either: it
+writes each part as it is, and gives it back as it was. SSAPling has no
+such codec built in. A codec for tensors would put all of a document's
+tensors in one part, in a format such as safetensors, and leave a tag where
+each one was. Here `Tensor`, `to_bytes` and `from_bytes` stand for the
+array library's type and the format's own functions:
+
+```python
+class TensorCodec:
+    def __init__(self):
+        self.json = JsonCodec()
+
+    def encode(self, value): ...              # records and collections: tensors inline
+    def decode(self, value): ...
+
+    def encode_document(self, document):
+        tensors = {}
+
+        def tagged(value):                    # each tensor becomes {"__tensor__": "<key>"}
+            if isinstance(value, Tensor):
+                key = str(len(tensors))
+                tensors[key] = value
+                return {"__tensor__": key}
+            ...                               # recurse into lists, tuples and dicts
+            return value
+
+        value = self.json.encode(tagged(document))
+        return value, [to_bytes(tensors)] if tensors else []
+
+    def decode_document(self, value, parts):
+        tensors = from_bytes(parts[0]) if parts else {}
+        return ...                            # self.json.decode(value), then each tag back to its tensor
+
+r.codecs.register("tensors", TensorCodec)
+store = RecordStore("runs/baseline", codec="tensors")
+store.save_document("checkpoints/120", {"step": 120, "weights": weights})
+```
+
+The store then holds:
+
+```text
+documents/checkpoints%2F120.jsonl
+documents/checkpoints%2F120.parts/0-3f9a1c2e.bin      the first part, as raw bytes
+```
+
+and `checkpoints%2F120.jsonl` reads:
+
+```text
+{"kind":"document","codec":"tensors","name":"checkpoints/120","parts":[{"file":"0-3f9a1c2e.bin","size":1048576}]}
+{"document":{"step":120,"weights":{"__tensor__":"0"}}}
+```
+
+- **The header line lists the parts**, in order: each one's file and its
+  size in bytes. A part's file name is its index and a random token, so no
+  two saves ever write the same file.
+- **A document is never read half-written.** The parts are written first,
+  each flushed to the disk, and the document's lines last. A save
+  interrupted before the lines leaves part files and no document: the name
+  is not listed, loading it raises `UnknownDocumentError`, and it can be
+  saved again. A save interrupted while the lines are written leaves a
+  `.jsonl` file that loading refuses with `StoreError`, as for a document
+  without parts.
+- **Part files left by an interrupted save are never read.** The store
+  never deletes them, because it cannot tell them from a save in progress.
+  They only take up space. Once nothing is writing to the store, any file
+  in a `.parts` directory that its document's header does not name, and
+  any `.parts` directory with no document, can be deleted by hand.
+- **A missing or truncated part is reported.** A part that is missing, or
+  not the size the header says, raises `StoreError` naming the file. The
+  store does not checksum parts: use a format that checks itself if that
+  matters.
+- **A part is held in memory whole**, when it is saved and when it is
+  loaded, where it arrives as `bytes`. The codec does not get the file's
+  path, so it cannot memory-map it.
+- **A document and its `.parts` directory go together.** Copy or move
+  both. Part file names are random, so two stores holding the same
+  documents are not byte for byte the same.
+- **Each document is read as it was written.** A document whose header
+  lists parts, even none, is read with `decode_document`; any other, such as
+  one from before the codec had these methods, is read with `decode`.
+
+`DocumentCodec`, in `ssapling.data`, is the `Protocol` for these two
+methods, for type checking. A codec need not inherit from it.
 
 ## Batching
 
@@ -588,11 +713,12 @@ where that batch would have been. Closing the iterator stops the workers.
 | `SourceExhaustedError` (a `LookupError`) | `max_draws` draws in a row were rejected while building a collection or drawing the remainder. Names the sampler and the reserved collections. |
 | `HeldOutError` (a `LookupError`) | A held-out collection was asked for without `purpose="evaluation"`. |
 | `UnknownCollectionError` (a `LookupError`) | No collection has that name; the error lists those that exist. |
-| `StoreError` (a `ValueError`) | A store's files are not what SSAPling writes: a non-empty directory that is not a store, a newer store version, an invalid line (named with its file and line), or a file whose first line names no codec. |
+| `StoreError` (a `ValueError`) | A store's files are not what SSAPling writes: a non-empty directory that is not a store, a newer store version, an invalid line (named with its file and line), a file whose first line names no codec, a document's [binary part](#binary-parts) that is missing or the wrong size, or a document with parts whose codec has no `decode_document`. |
 | `UnknownRecordError` (a `LookupError`) | The store holds no record with that id. |
 | `UnknownDocumentError` (a `LookupError`) | The store holds no document with that name. |
 | `ValueError` from `RecordStore` | A record id, collection name or document name already in the store, a step that breaks a [builder check](#building-a-record), or a finished record changed. |
 | `TypeError` from a codec | A payload the codec cannot encode, named with where it is. Nothing is written. |
+| `TypeError` from `RecordStore` | A codec with only one of `encode_document` and `decode_document`, or an `encode_document` that does not return a JSON-ready value and a list or tuple of `bytes`, `bytearray` or `memoryview` [parts](#binary-parts). Nothing is written. |
 | `UnknownComponentError` from `RecordStore` or `batches` | A codec or collator name that is not registered. |
 | `ValueError`, `TypeError` from `batches` | `batch_size` below 1, negative `workers`, or a `collate` or `setup` of the wrong type. |
 | `ValueError`, `TypeError` from `Collections` | A taken or empty name, a negative size, `max_draws` below 1, a seed that is not an integer, a sampler drawing from another source, a sampler whose `draw` does not return a `Sample`, or a source that neither generates nor lists. |

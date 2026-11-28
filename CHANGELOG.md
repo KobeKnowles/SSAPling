@@ -7,6 +7,29 @@ change the public interface; every such change is listed here.
 
 ## [Unreleased]
 
+### Added
+
+- **Binary parts in documents** (`ssapling.data`): a codec with the
+  optional methods `encode_document` and `decode_document` (the
+  `DocumentCodec` protocol) keeps a document's large binary values, such as
+  a model's weights in a checkpoint, as raw bytes in files of their own
+  (`documents/<name>.parts/`), not as base64. `save_document` and
+  `load_document` are called as before, so the `checkpoint` stage and
+  `Runner.resume` use parts whenever the run's store has such a codec
+  (`output=RecordStore(path, codec=...)`). Parts are written before the
+  document's lines, so an interrupted save never leaves a document that
+  reads as complete, and a missing or wrong-size part raises `StoreError`.
+  Records and collections do not have parts.
+
+### Changed
+
+- `STORE_VERSION` is 2. A store is version 1 until a document is first
+  written with `encode_document`, and version 2 from then on. Stores written
+  by 0.1.0 read as before, and existing codecs write the same bytes as
+  before. SSAPling 0.1.0 refuses a version 2 store and asks for an upgrade.
+- A document file whose second line is not the document's body raises
+  `StoreError`, as other damaged files do, where it raised `KeyError`.
+
 ## [0.1.0] - 2026-11-17
 
 The first release. Every area is built, tested and documented.

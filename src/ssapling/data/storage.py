@@ -10,13 +10,20 @@ it is being written, reading back, reservations, provenance, and schema
 versions. It never interprets payloads: a codec turns them into JSON-ready
 values and back, and every file names the codec it was written with, so it
 is read back with the right one.
+
+A codec may also keep a document's large binary values out of its JSON, as
+**parts**: raw bytes the store writes to files of their own (see
+``DocumentCodec``).
 """
 
 import dataclasses
 import gzip
 import json
 import os
-from collections.abc import Iterator, Mapping
+import re
+import secrets
+import time
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Protocol
@@ -37,11 +44,22 @@ __all__ = ["STORE_FORMAT", "STORE_VERSION", "RecordStore", "Store"]
 STORE_FORMAT = "ssapling-store"
 """The format name in a store's manifest."""
 
-STORE_VERSION = 1
-"""The version of the store layout this SSAPling writes and reads."""
+STORE_VERSION = 2
+"""The newest version of the store layout this SSAPling writes and reads.
+
+A store's manifest says 1 until a document is first written with a codec's
+``encode_document``, and 2 from then on, so a store without one stays
+readable by SSAPling 0.1.0.
+"""
+
+_FIRST_VERSION = 1  # what a new store's manifest says
+_PARTS_VERSION = 2  # the first version in which a document's header may list parts
 
 _SUFFIX = ".jsonl"
 _COMPRESSED = ".jsonl.gz"  # a finished record, with compress=True
+_PARTS = ".parts"  # the directory of a document's binary parts
+_PART_NAME = re.compile(r"[0-9]+-[0-9a-f]{8}\.bin")
+_DOCUMENT_METHODS = ("encode_document", "decode_document")  # a codec has both or neither
 
 
 class Store(Protocol):
@@ -119,6 +137,7 @@ class RecordStore:
             records/<record id>.jsonl       # a header line, one line per step, a summary line
             collections/<name>.jsonl        # a header line, one line per item
             documents/<name>.jsonl          # a header line, then the document
+            documents/<name>.parts/         # the document's binary parts, if its codec makes any
 
     Each step is checked as it is appended, by the same rules as
     ``RecordBuilder``, and written straight away, so a record survives an
@@ -135,6 +154,14 @@ class RecordStore:
     plain and compressed records alike. Collections and documents are never
     compressed.
 
+    With a codec that has ``encode_document`` and ``decode_document`` (see
+    ``DocumentCodec``), a document's binary parts are written as raw bytes,
+    one file each, before its lines, and its header line names each part's
+    file and size. So a document is never read half-written: a save
+    interrupted before its lines are written leaves part files that nothing
+    reads, and no document. The first document saved with such a codec makes
+    the store version 2.
+
     Args:
         root: The store's directory. It is created if missing; an existing
             directory must be a store already, or empty.
@@ -146,6 +173,8 @@ class RecordStore:
         StoreError: ``root`` is not empty and not a store, or was written by
             a newer SSAPling.
         UnknownComponentError: ``codec`` is not a registered codec.
+        TypeError: ``codec`` has only one of ``encode_document`` and
+            ``decode_document``.
     """
 
     def __init__(
@@ -332,19 +361,46 @@ class RecordStore:
     def save_document(self, name: str, document: Mapping[str, Any]) -> None:
         """Save ``document``, a mapping of payloads the codec can encode, under ``name``.
 
-        A saved name is never overwritten.
+        A saved name is never overwritten. If the codec has
+        ``encode_document``, the binary parts it returns are written first,
+        each to a new file, and the document's lines last.
 
         Raises:
             ValueError: The store already holds a document with this name.
-            TypeError: The codec cannot encode part of the document.
+            TypeError: The codec cannot encode part of the document, or its
+                ``encode_document`` returns something other than a JSON-ready
+                value and a list or tuple of bytes-like parts. Nothing is
+                written.
         """
         path = self._document_path(name)
         if path.exists():
             raise ValueError(f"the store at {self.root} already holds a document {name!r}")
-        lines = self._line({"kind": "document", "codec": self._codec_name, "name": name})
-        lines += self._line({"document": dict(document)})
+        header: dict[str, Any] = {"kind": "document", "codec": self._codec_name, "name": name}
+        encode_document = getattr(self._codec(self._codec_name), "encode_document", None)
+        files: dict[str, bytes | bytearray | memoryview] = {}
+        if encode_document is None:
+            lines = self._line(header) + self._line({"document": dict(document)})
+        else:
+            value, parts = _value_and_parts(encode_document(dict(document)))
+            files = {
+                f"{index}-{secrets.token_hex(4)}.bin": part for index, part in enumerate(parts)
+            }
+            header["parts"] = [
+                {"file": file_name, "size": memoryview(part).nbytes}
+                for file_name, part in files.items()
+            ]
+            lines = self._line(header) + _json_line({"document": value})
+            _stamp(self.root, _PARTS_VERSION)
         path.parent.mkdir(exist_ok=True)
-        with path.open("xb") as file:
+        directory = _parts_directory(path)
+        if files:
+            directory.mkdir(exist_ok=True)
+        for file_name, part in files.items():
+            with (directory / file_name).open("xb") as file:
+                file.write(part)
+                file.flush()
+                os.fsync(file.fileno())  # on the disk before the lines that name it
+        with path.open("xb") as file:  # last: the document exists once its parts are whole
             file.write(lines)
 
     def load_document(self, name: str) -> dict[str, Any]:
@@ -352,15 +408,38 @@ class RecordStore:
 
         Raises:
             UnknownDocumentError: The store holds no such document.
-            StoreError: The file is not what SSAPling writes.
+            StoreError: The file is not what SSAPling writes; or one of the
+                document's binary parts is missing or not the size its header
+                says; or its codec has no ``decode_document`` to read them.
+            TypeError: The codec its file names has only one of
+                ``encode_document`` and ``decode_document``.
         """
         path = self._document_path(name)
         if not path.exists():
             raise UnknownDocumentError(name, str(self.root))
-        docs = self._read_docs(path)
-        if docs[0].get("kind") != "document" or len(docs) != 2:
+        codec, raw = self._read_lines(path)
+        header = codec.decode(raw[0])
+        if header.get("kind") != "document" or len(raw) != 2:
             raise StoreError(f"{path}: not a document file")
-        document: dict[str, Any] = docs[1]["document"]
+        has_parts = "parts" in header
+        body = raw[1] if has_parts else codec.decode(raw[1])  # with parts, decoded below
+        if not isinstance(body, dict) or "document" not in body:
+            raise StoreError(f"{path}: not a document file")
+        if not has_parts:
+            document: dict[str, Any] = body["document"]
+            return document
+        decode_document = getattr(codec, "decode_document", None)
+        if decode_document is None:
+            raise StoreError(
+                f"{path}: the document has binary parts, but the codec {header['codec']!r} "
+                "has no decode_document to read them with"
+            )
+        parts = [
+            _read_part(_parts_directory(path) / file_name, size)
+            for file_name, size in _listed_parts(header["parts"], path)
+        ]
+        with _reading(path):
+            document = decode_document(body["document"], parts)
         return document
 
     def document_names(self) -> tuple[str, ...]:
@@ -371,14 +450,20 @@ class RecordStore:
 
     def _codec(self, name: str) -> Codec:
         if name not in self._codecs:
-            self._codecs[name] = codecs.create(name)
+            codec = codecs.create(name)
+            has = [m for m in _DOCUMENT_METHODS if getattr(codec, m, None) is not None]
+            if len(has) == 1:
+                (lacks,) = set(_DOCUMENT_METHODS) - set(has)
+                raise TypeError(
+                    f"the codec {name!r} has {has[0]} but no {lacks}: "
+                    "a codec that keeps binary parts needs both"
+                )
+            self._codecs[name] = codec
         return self._codecs[name]
 
     def _line(self, document: Mapping[str, Any]) -> bytes:
         """One line of a file: ``document`` encoded with the store's codec, as JSON."""
-        encoded = self._codec(self._codec_name).encode(dict(document))
-        text = json.dumps(encoded, ensure_ascii=False, separators=(",", ":"))
-        return text.encode("utf-8") + b"\n"
+        return _json_line(self._codec(self._codec_name).encode(dict(document)))
 
     def _write(self, record_id: str, line: bytes) -> None:
         with self._record_path(record_id).open("ab") as file:
@@ -397,7 +482,12 @@ class RecordStore:
         )
 
     def _read_docs(self, path: Path) -> list[dict[str, Any]]:
-        """Every complete line of ``path``, decoded with the codec its first line names.
+        """Every complete line of ``path``, decoded with the codec its first line names."""
+        codec, raw = self._read_lines(path)
+        return [codec.decode(doc) for doc in raw]
+
+    def _read_lines(self, path: Path) -> tuple[Codec, list[Any]]:
+        """The codec ``path``'s first line names, and every complete line, as JSON.
 
         A last line without its newline was only partly written, so it is
         ignored.
@@ -414,8 +504,7 @@ class RecordStore:
                 raise StoreError(f"{path}, line {number}: not valid JSON ({error.msg})") from None
         if not raw or not isinstance(raw[0], dict) or "codec" not in raw[0]:
             raise StoreError(f"{path}: the first line does not name a codec")
-        codec = self._codec(raw[0]["codec"])
-        return [codec.decode(doc) for doc in raw]
+        return self._codec(raw[0]["codec"]), raw
 
     def _record_path(self, record_id: str) -> Path:
         check_identifier(record_id, "a record id")
@@ -436,19 +525,7 @@ class RecordStore:
 def _open(root: Path) -> None:
     """Check that ``root`` is a store, or make it one."""
     manifest = root / "manifest.json"
-    if manifest.exists():
-        try:
-            content = json.loads(manifest.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as error:
-            raise StoreError(f"{manifest}: not valid JSON ({error.msg})") from None
-        if not isinstance(content, dict) or content.get("format") != STORE_FORMAT:
-            raise StoreError(f"{manifest} is not an SSAPling store manifest")
-        version = content.get("version")
-        if not isinstance(version, int) or version > STORE_VERSION:
-            raise StoreError(
-                f"the store at {root} has version {version!r}, but this version of SSAPling "
-                f"reads up to {STORE_VERSION}; upgrade SSAPling to read it"
-            )
+    if _manifest(root) is not None:
         return
     if root.exists() and any(root.iterdir()):
         raise StoreError(
@@ -456,8 +533,62 @@ def _open(root: Path) -> None:
             "use a new or empty directory"
         )
     root.mkdir(parents=True, exist_ok=True)
-    content = {"format": STORE_FORMAT, "version": STORE_VERSION}
+    content = {"format": STORE_FORMAT, "version": _FIRST_VERSION}
     manifest.write_text(json.dumps(content) + "\n", encoding="utf-8")
+
+
+def _manifest(root: Path) -> dict[str, Any] | None:
+    """What ``root``'s manifest says, checked; ``None`` if it has none.
+
+    Raises:
+        StoreError: The manifest is not a store's, or a newer SSAPling's.
+    """
+    manifest = root / "manifest.json"
+    try:
+        content = json.loads(manifest.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except json.JSONDecodeError as error:
+        raise StoreError(f"{manifest}: not valid JSON ({error.msg})") from None
+    if not isinstance(content, dict) or content.get("format") != STORE_FORMAT:
+        raise StoreError(f"{manifest} is not an SSAPling store manifest")
+    version = content.get("version")
+    if not isinstance(version, int) or version > STORE_VERSION:
+        raise StoreError(
+            f"the store at {root} has version {version!r}, but this version of SSAPling "
+            f"reads up to {STORE_VERSION}; upgrade SSAPling to read it"
+        )
+    return content
+
+
+def _stamp(root: Path, version: int) -> None:
+    """Raise the version in ``root``'s manifest to ``version``, if it is lower.
+
+    The new manifest is flushed to the disk and then replaces the old in
+    one step, so the store always has a whole one.
+
+    Raises:
+        StoreError: The manifest is missing, or no longer a store's.
+    """
+    manifest = root / "manifest.json"
+    content = _manifest(root)
+    if content is None:
+        raise StoreError(f"{manifest}: the store's manifest is missing")
+    if content["version"] >= version:
+        return
+    partial = manifest.with_name(manifest.name + ".partial")
+    with partial.open("w", encoding="utf-8") as file:
+        file.write(json.dumps({**content, "version": version}) + "\n")
+        file.flush()
+        os.fsync(file.fileno())
+    for wait in (0.05, 0.1, 0.2, 0.4, None):
+        try:
+            partial.replace(manifest)
+            return
+        except PermissionError:  # on Windows, while another program has the manifest open
+            if wait is None:
+                raise
+            time.sleep(wait)
 
 
 # File names
@@ -477,6 +608,73 @@ def _names_in(directory: Path, suffix: str = _SUFFIX) -> tuple[str, ...]:
 def _compressed(path: Path) -> Path:
     """Where a record's file goes once it is compressed."""
     return path.with_name(path.name[: -len(_SUFFIX)] + _COMPRESSED)
+
+
+def _json_line(value: Any) -> bytes:
+    """One line of a file: ``value``, which is JSON-ready, as JSON."""
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return text.encode("utf-8") + b"\n"
+
+
+# A document's binary parts
+
+
+def _value_and_parts(encoded: object) -> tuple[Any, Sequence[bytes | bytearray | memoryview]]:
+    """What a codec's ``encode_document`` returned, if it is a value and parts a file can take."""
+    if not isinstance(encoded, tuple) or len(encoded) != 2:
+        raise TypeError(
+            "encode_document must return a pair, the JSON-ready value and its parts, "
+            f"got {type(encoded).__name__}"
+        )
+    value, parts = encoded
+    if not isinstance(parts, list | tuple):
+        raise TypeError(
+            f"encode_document: the parts must be a list or a tuple, got {type(parts).__name__}"
+        )
+    for index, part in enumerate(parts):
+        if not isinstance(part, bytes | bytearray | memoryview):
+            raise TypeError(
+                f"encode_document: part {index} must be bytes, a bytearray or a memoryview, "
+                f"got {type(part).__name__}"
+            )
+        if isinstance(part, memoryview) and not part.c_contiguous:
+            raise TypeError(f"encode_document: part {index} must be a contiguous memoryview")
+    return value, parts
+
+
+def _parts_directory(path: Path) -> Path:
+    """Where the parts of the document at ``path`` go."""
+    return path.with_name(path.name[: -len(_SUFFIX)] + _PARTS)
+
+
+def _listed_parts(listed: object, path: Path) -> list[tuple[str, int]]:
+    """Each part's file name and size, as the header of the document at ``path`` lists them."""
+    unlisted = StoreError(f"{path}: the header does not list the document's parts")
+    if not isinstance(listed, list):
+        raise unlisted
+    parts = []
+    for entry in listed:
+        if not isinstance(entry, dict):
+            raise unlisted
+        file_name, size = entry.get("file"), entry.get("size")
+        # Only a name this store gives a part: never a path out of the parts directory.
+        if not isinstance(file_name, str) or not _PART_NAME.fullmatch(file_name):
+            raise unlisted
+        if not isinstance(size, int):
+            raise unlisted
+        parts.append((file_name, size))
+    return parts
+
+
+def _read_part(path: Path, size: int) -> bytes:
+    """The bytes of the part at ``path``, which its document says is ``size`` bytes."""
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        raise StoreError(f"{path}: the part is missing") from None
+    if len(data) != size:
+        raise StoreError(f"{path}: the part is {len(data)} bytes, but its document says {size}")
+    return data
 
 
 @contextmanager

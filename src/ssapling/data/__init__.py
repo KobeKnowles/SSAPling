@@ -11,7 +11,7 @@ Enforced by tests/test_layering.py.
 
 from .batching import batches, collators
 from .collections import Collections, Drawn
-from .encoding import Codec, JsonCodec, codecs
+from .encoding import Codec, DocumentCodec, JsonCodec, codecs
 from .errors import (
     HeldOutError,
     SourceExhaustedError,
@@ -55,6 +55,7 @@ __all__ = [
     "Clock",
     "Codec",
     "Collections",
+    "DocumentCodec",
     "Drawn",
     "GeneratedSampler",
     "GeneratedSettings",
