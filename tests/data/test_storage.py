@@ -3,13 +3,16 @@
 import gzip
 import itertools
 import json
+import re
 from pathlib import Path
+from typing import Any, ClassVar
 
 import pytest
 
 from ssapling.core import UnknownComponentError
 from ssapling.data import (
     Collections,
+    JsonCodec,
     Provenance,
     Record,
     RecordBuilder,
@@ -22,11 +25,12 @@ from ssapling.data import (
     UniformSampler,
     UnknownDocumentError,
     UnknownRecordError,
+    codecs,
     samplers,
 )
 from ssapling.environments import ResetResult, StepResult
 from ssapling.teachers import TeacherRequest, TeacherResponse
-from tests.fixtures.collators import register_components
+from tests.fixtures.collators import BlobCodec, register_components
 from tests.fixtures.environments import DigitPadEnv, NimEnv
 from tests.fixtures.tasks import AdditionSettings, AdditionTask, NumberBook, PuzzleBook
 from tests.fixtures.teachers import DigitTutor, DigitTutorSettings
@@ -111,8 +115,8 @@ def test_a_directory_that_is_not_a_store_is_refused(tmp_path: Path):
 
 
 def test_a_store_from_a_newer_ssapling_is_refused(tmp_path: Path):
-    (tmp_path / "manifest.json").write_text(json.dumps({"format": "ssapling-store", "version": 2}))
-    with pytest.raises(StoreError, match=r"version 2.*upgrade SSAPling"):
+    (tmp_path / "manifest.json").write_text(json.dumps({"format": "ssapling-store", "version": 3}))
+    with pytest.raises(StoreError, match=r"version 3.*upgrade SSAPling"):
         RecordStore(tmp_path)
     (tmp_path / "manifest.json").write_text(json.dumps({"format": "other"}))
     with pytest.raises(StoreError, match="not an SSAPling store manifest"):
@@ -230,6 +234,16 @@ DAMAGES = {
     "document with an extra line": (
         "documents/run.jsonl",
         lines_changed(lambda ls: [*ls, ls[1]]),
+        "not a document file",
+    ),
+    "document without its body": (
+        "documents/run.jsonl",
+        lines_changed(lambda ls: [ls[0], {"other": 1}]),
+        "not a document file",
+    ),
+    "document whose body is not a mapping": (
+        "documents/run.jsonl",
+        lines_changed(lambda ls: [ls[0], [1]]),
         "not a document file",
     ),
     "manifest that is not JSON": (
@@ -513,3 +527,389 @@ def test_a_compressed_record_has_the_same_bytes_each_time(tmp_path: Path):
         RecordStore(tmp_path / name, compress=True).write(digit_pad_record())
     one, two = ((tmp_path / n / "records" / "pad-1.jsonl.gz").read_bytes() for n in ("one", "two"))
     assert one == two
+
+
+# Documents with binary parts
+
+CHECKPOINT = {"step": 12, "weights": b"\x00\x01\x02\xff", "layers": [{"bias": b"\x07"}], "at": (1,)}
+BLOB = b"\x00\x01\x02\xff\x07"  # what the "blobs" codec makes of it: every bytes value, in one part
+
+V1_DOCUMENT = {"aggregates": {"accuracy": 0.75}, "pair": (1, 2), "raw": b"\x00"}
+V1_FILE = (  # documents/results%2Fassess-1.jsonl, as SSAPling 0.1.0 wrote V1_DOCUMENT
+    b'{"kind":"document","codec":"json","name":"results/assess-1"}\n'
+    b'{"document":{"aggregates":{"accuracy":0.75},"pair":{"__tuple__":[1,2]},'
+    b'"raw":{"__bytes__":"AA=="}}}\n'
+)
+
+
+def blob_store(root: Path) -> RecordStore:
+    register_components()  # registers the "blobs" codec
+    return RecordStore(root, codec="blobs")
+
+
+def header_and_parts(root: Path, file_name: str) -> tuple[dict[str, Any], list[Path]]:
+    """A saved document's header line, and the files in its parts directory."""
+    path = root / "documents" / f"{file_name}.jsonl"
+    directory = path.with_suffix(".parts")
+    parts = sorted(directory.iterdir()) if directory.exists() else []
+    return json.loads(path.read_text().splitlines()[0]), parts
+
+
+def version(root: Path) -> int:
+    number: int = json.loads((root / "manifest.json").read_text())["version"]
+    return number
+
+
+def files(root: Path) -> dict[str, bytes]:
+    """Every file under ``root``, by name, with its bytes."""
+    return {path.name: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+def test_a_documents_parts_are_raw_bytes_in_files_of_their_own(tmp_path: Path):
+    """Given a codec with encode_document, when a document is saved, then each part it returns is
+    a file of raw bytes, the header line names that file and its size, and no base64 is written.
+    The document reads back equal, through a store opened with any codec."""
+    blob_store(tmp_path).save_document("checkpoints/12", CHECKPOINT)
+    header, (part,) = header_and_parts(tmp_path, "checkpoints%2F12")
+    assert re.fullmatch(r"0-[0-9a-f]{8}\.bin", part.name)
+    assert part.read_bytes() == BLOB
+    assert header == {
+        "kind": "document",
+        "codec": "blobs",
+        "name": "checkpoints/12",
+        "parts": [{"file": part.name, "size": len(BLOB)}],
+    }
+    assert "__bytes__" not in (tmp_path / "documents" / "checkpoints%2F12.jsonl").read_text()
+    assert RecordStore(tmp_path).load_document("checkpoints/12") == CHECKPOINT
+
+
+def test_a_document_that_yields_no_parts_has_no_parts_directory(tmp_path: Path):
+    """Given a codec with encode_document that returns no parts for a document, then the header
+    says so with an empty list, no directory is made, and the document reads back equal."""
+    store = blob_store(tmp_path)
+    store.save_document("run", {"seed": 7, "at": (1, 2)})
+    header, parts = header_and_parts(tmp_path, "run")
+    assert header["parts"] == []
+    assert parts == []
+    assert [path.name for path in (tmp_path / "documents").iterdir()] == ["run.jsonl"]
+    assert store.load_document("run") == {"seed": 7, "at": (1, 2)}
+
+
+def test_a_store_is_version_2_once_a_document_is_written_with_encode_document(tmp_path: Path):
+    """Given a version 1 store, when records, collections and a json document are written, then
+    it stays version 1, which SSAPling 0.1.0 reads. When a document is first written through
+    encode_document, then it becomes version 2, and it opens and reads as before."""
+    store = blob_store(tmp_path)
+    store.write(digit_pad_record())
+    RecordStore(tmp_path).save_document("run", {"seed": 7})
+    assert version(tmp_path) == 1
+
+    store.save_document("checkpoints/12", CHECKPOINT)
+    assert json.loads((tmp_path / "manifest.json").read_text()) == {
+        "format": "ssapling-store",
+        "version": 2,
+    }
+    reopened = RecordStore(tmp_path)
+    assert reopened.load_document("run") == {"seed": 7}
+    assert reopened.read("pad-1") == digit_pad_record()
+
+
+def test_a_document_with_parts_is_never_overwritten(tmp_path: Path):
+    """Given a saved document with parts, when its name is saved again, then the save is refused
+    and the first document's files are as they were."""
+    store = blob_store(tmp_path)
+    store.save_document("checkpoints/12", CHECKPOINT)
+    before = files(tmp_path)
+    assert len(before) == 3  # the manifest, the document's lines, and its part
+    with pytest.raises(ValueError, match="already holds a document 'checkpoints/12'"):
+        store.save_document("checkpoints/12", {"weights": b"other"})
+    assert files(tmp_path) == before
+    assert store.load_document("checkpoints/12") == CHECKPOINT
+
+
+@pytest.mark.parametrize(
+    ("returned", "message"),
+    [
+        ({"seed": 7}, "encode_document must return a pair"),
+        (({"seed": 7}, b"\x00"), "the parts must be a list or a tuple"),
+        (({"seed": 7}, [b"\x00", "text"]), "part 1 must be bytes, a bytearray or a memoryview"),
+        (({"seed": 7}, [memoryview(b"\x00\x01\x02")[::2]]), "part 0 must be a contiguous"),
+        (({"tags": {1, 2}}, [b"\x00"]), "not JSON serializable"),
+    ],
+    ids=[
+        "not a pair",
+        "parts that are not a list",
+        "a part that is text",
+        "a part with gaps",
+        "a value JSON cannot hold",
+    ],
+)
+def test_a_wrong_return_from_encode_document_writes_nothing(
+    tmp_path: Path, returned: Any, message: str
+):
+    """Given a codec whose encode_document returns something the store cannot write, when a
+    document is saved, then a TypeError says what, and nothing is written: no part, no document,
+    no new version."""
+    wrong = type("Wrong", (BlobCodec,), {"encode_document": lambda self, document: returned})
+    codecs.register("wrong", wrong, replace=True)
+    store = RecordStore(tmp_path, codec="wrong")
+    with pytest.raises(TypeError, match=message):
+        store.save_document("checkpoints/12", CHECKPOINT)
+    assert not (tmp_path / "documents").exists()
+    assert store.document_names() == ()
+    assert version(tmp_path) == 1
+
+
+def test_a_save_interrupted_while_writing_parts_leaves_no_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Given a save that stops after a part's bytes are written, before its document line, then
+    the store holds no such document: it is not listed and not found. The store is version 2
+    already, and the part it left is never read: saving the name again writes new files, and the
+    document reads back whole.
+
+    The save is stopped where the store flushes the part to the disk, its second flush after the
+    manifest's, so this also checks that each is flushed, and in that order."""
+    flushed = []
+
+    def cut(descriptor: int) -> None:
+        flushed.append(descriptor)
+        if len(flushed) == 2:
+            raise OSError("the power went")
+
+    store = blob_store(tmp_path)
+    with monkeypatch.context() as patched:
+        patched.setattr("ssapling.data.storage.os.fsync", cut)
+        with pytest.raises(OSError, match="the power went"):
+            store.save_document("checkpoints/12", CHECKPOINT)
+    assert version(tmp_path) == 2  # stamped before any part, so 0.1.0 never opens this store
+    directory = tmp_path / "documents" / "checkpoints%2F12.parts"
+    (orphan,) = directory.iterdir()  # written before the line, which never was
+    assert not (tmp_path / "documents" / "checkpoints%2F12.jsonl").exists()
+    assert store.document_names() == ()
+    with pytest.raises(UnknownDocumentError):
+        store.load_document("checkpoints/12")
+
+    store.save_document("checkpoints/12", CHECKPOINT)
+    header, parts = header_and_parts(tmp_path, "checkpoints%2F12")
+    assert len(parts) == 2
+    assert header["parts"][0]["file"] != orphan.name
+    assert store.document_names() == ("checkpoints/12",)
+    assert store.load_document("checkpoints/12") == CHECKPOINT
+
+
+@pytest.mark.parametrize(("has", "lacks"), [("encode", "decode"), ("decode", "encode")])
+def test_a_codec_with_half_the_document_methods_is_refused(tmp_path: Path, has: str, lacks: str):
+    """Given a codec with only one of encode_document and decode_document, when a store is opened
+    with it, then a TypeError names the one it lacks."""
+    half = type("Half", (JsonCodec,), {f"{has}_document": getattr(BlobCodec, f"{has}_document")})
+    codecs.register("half", half, replace=True)
+    with pytest.raises(TypeError, match=f"'half' has {has}_document but no {lacks}_document"):
+        RecordStore(tmp_path, codec="half")
+
+
+PART_DAMAGES = {
+    "missing": (lambda part: part.unlink(), "is missing"),
+    "cut short": (lambda part: part.write_bytes(BLOB[:2]), "is 2 bytes, but its document says 5"),
+    "too long": (lambda part: part.write_bytes(BLOB + b"!"), "is 6 bytes, but its document says 5"),
+}
+
+
+@pytest.mark.parametrize("damage", PART_DAMAGES.values(), ids=PART_DAMAGES.keys())
+def test_a_missing_or_wrong_sized_part_is_reported_never_misread(tmp_path: Path, damage):
+    """Given a document whose part file is missing or not the size its header says, when it is
+    loaded, then a StoreError names the file and what is wrong."""
+    change, message = damage
+    store = blob_store(tmp_path)
+    store.save_document("checkpoints/12", CHECKPOINT)
+    _, (part,) = header_and_parts(tmp_path, "checkpoints%2F12")
+    change(part)
+    with pytest.raises(StoreError, match=rf"{re.escape(part.name)}: the part {message}"):
+        store.load_document("checkpoints/12")
+
+
+@pytest.mark.parametrize(
+    "listed",
+    ["0-00000000.bin", [{"size": 5}], [{"file": "../run.jsonl", "size": 5}]],
+    ids=["not a list", "no file name", "a file outside the parts directory"],
+)
+def test_a_header_that_does_not_list_its_parts_is_reported(tmp_path: Path, listed: Any):
+    """Given a document whose header's parts are not a list of part files and sizes, when it is
+    loaded, then a StoreError says so, and no file outside its parts directory is read."""
+    store = blob_store(tmp_path)
+    store.save_document("checkpoints/12", CHECKPOINT)
+    path = tmp_path / "documents" / "checkpoints%2F12.jsonl"
+    header, document = path.read_text().splitlines()
+    path.write_text(json.dumps({**json.loads(header), "parts": listed}) + "\n" + document + "\n")
+    with pytest.raises(StoreError, match="the header does not list the document's parts"):
+        store.load_document("checkpoints/12")
+
+
+@pytest.mark.parametrize("body", ['{"other":1}', "[1]"], ids=["no document", "not a mapping"])
+def test_a_document_with_parts_and_a_damaged_body_is_reported(tmp_path: Path, body: str):
+    """Given a document with parts whose second line is not its body, when it is loaded, then a
+    StoreError says it is not a document file."""
+    store = blob_store(tmp_path)
+    store.save_document("checkpoints/12", CHECKPOINT)
+    path = tmp_path / "documents" / "checkpoints%2F12.jsonl"
+    path.write_text(path.read_text().splitlines()[0] + "\n" + body + "\n")
+    with pytest.raises(StoreError, match="not a document file"):
+        store.load_document("checkpoints/12")
+
+
+MANIFEST_DAMAGES = {
+    "not JSON": (lambda manifest: manifest.write_text("{not json"), "not valid JSON"),
+    "missing": (lambda manifest: manifest.unlink(), "the store's manifest is missing"),
+    "another format": (
+        lambda manifest: manifest.write_text('{"format": "other", "version": 1}'),
+        "not an SSAPling store manifest",
+    ),
+    "no version": (
+        lambda manifest: manifest.write_text('{"format": "ssapling-store"}'),
+        "has version None",
+    ),
+}
+
+
+@pytest.mark.parametrize("damage", MANIFEST_DAMAGES.values(), ids=MANIFEST_DAMAGES.keys())
+def test_a_manifest_damaged_after_the_store_is_opened_is_reported(tmp_path: Path, damage):
+    """Given an open store whose manifest is then damaged or removed, when a document is saved
+    with parts, which reads the manifest to make the store version 2, then a StoreError says
+    what is wrong with it, as when a store is opened, and no part or document is written."""
+    change, message = damage
+    store = blob_store(tmp_path)
+    change(tmp_path / "manifest.json")
+    with pytest.raises(StoreError, match=message):
+        store.save_document("checkpoints/12", CHECKPOINT)
+    assert not (tmp_path / "documents").exists()
+
+
+def test_parts_are_refused_by_a_codec_that_cannot_decode_them(tmp_path: Path):
+    """Given a document with parts, when its codec's name now gives a codec without
+    decode_document, then loading raises StoreError and does not misread the document."""
+    codecs.register("changed", BlobCodec, replace=True)
+    RecordStore(tmp_path, codec="changed").save_document("checkpoints/12", CHECKPOINT)
+    codecs.register("changed", JsonCodec, replace=True)
+    with pytest.raises(StoreError, match="the codec 'changed' has no decode_document"):
+        RecordStore(tmp_path).load_document("checkpoints/12")
+
+
+def test_the_json_codec_writes_a_document_as_0_1_0_did(tmp_path: Path):
+    """Given a codec without the document methods, when a document is saved, then its file is
+    byte for byte what SSAPling 0.1.0 wrote, and the store stays version 1."""
+    RecordStore(tmp_path).save_document("results/assess-1", V1_DOCUMENT)
+    documents = tmp_path / "documents"
+    assert [path.name for path in documents.iterdir()] == ["results%2Fassess-1.jsonl"]
+    assert (documents / "results%2Fassess-1.jsonl").read_bytes() == V1_FILE
+    assert version(tmp_path) == 1
+
+
+@pytest.mark.parametrize("codec", ["json", "blobs"])
+def test_a_document_written_by_0_1_0_reads_back_exactly(tmp_path: Path, codec: str):
+    """Given a store as SSAPling 0.1.0 wrote it, when its document is loaded, by a store whose
+    own codec has the document methods or not, then it comes back exactly, read with the codec
+    its file names, and the store is left as it was."""
+    register_components()
+    (tmp_path / "documents").mkdir()
+    (tmp_path / "manifest.json").write_text('{"format": "ssapling-store", "version": 1}\n')
+    (tmp_path / "documents" / "results%2Fassess-1.jsonl").write_bytes(V1_FILE)
+    store = RecordStore(tmp_path, codec=codec)
+    assert store.document_names() == ("results/assess-1",)
+    assert store.load_document("results/assess-1") == V1_DOCUMENT
+    assert version(tmp_path) == 1
+
+
+def test_a_document_without_parts_in_its_header_is_read_with_decode(tmp_path: Path):
+    """Given a document saved by the json codec under a name that now gives a codec with the
+    document methods, then it is still read with decode: its header lists no parts."""
+
+    def refuse(self: Any, value: Any, parts: Any) -> Any:
+        raise AssertionError("decode_document was called for a document without parts")
+
+    codecs.register("grown", JsonCodec, replace=True)
+    RecordStore(tmp_path, codec="grown").save_document("run", {"raw": b"\x00", "at": (1,)})
+    codecs.register("grown", type("Grown", (BlobCodec,), {"decode_document": refuse}), replace=True)
+    assert RecordStore(tmp_path).load_document("run") == {"raw": b"\x00", "at": (1,)}
+
+
+class ThreeParts(BlobCodec):
+    """Keeps a document's "parts" as its parts, and counts its calls."""
+
+    calls: ClassVar[list[Any]] = []
+
+    def encode_document(self, document: Any) -> tuple[Any, list[Any]]:
+        self.calls.append("encode_document")
+        return {"count": len(document["parts"])}, list(document["parts"])
+
+    def decode_document(self, value: Any, parts: Any) -> Any:
+        self.calls.append(("decode_document", value, parts))
+        return {"parts": parts}
+
+
+def test_several_parts_of_any_bytes_type_come_back_as_bytes_in_order(tmp_path: Path):
+    """Given an encode_document that returns bytes, a bytearray, a memoryview of wider items and
+    an empty part, when the document is saved and loaded, then encode_document is called once,
+    each part is a file named by its index with its size in bytes, and decode_document is called
+    once with the value and every part as bytes, in the order they were returned."""
+    codecs.register("three", ThreeParts, replace=True)
+    ThreeParts.calls.clear()
+    wide = memoryview(b"\x01\x00\x02\x00").cast("H")  # two items, four bytes
+    store = RecordStore(tmp_path, codec="three")
+    store.save_document("run", {"parts": [b"a", bytearray(b"bb"), wide, b""]})
+    assert ThreeParts.calls == ["encode_document"]
+
+    header, parts = header_and_parts(tmp_path, "run")
+    assert [re.sub(r"-[0-9a-f]{8}", "", part.name) for part in parts] == [
+        f"{n}.bin" for n in "0123"
+    ]
+    assert [entry["file"] for entry in header["parts"]] == [part.name for part in parts]
+    assert [entry["size"] for entry in header["parts"]] == [1, 2, 4, 0]
+
+    expected = [b"a", b"bb", b"\x01\x00\x02\x00", b""]
+    assert store.load_document("run") == {"parts": expected}
+    assert ThreeParts.calls[1:] == [("decode_document", {"count": 4}, expected)]
+    assert all(type(part) is bytes for part in ThreeParts.calls[1][2])
+
+
+def test_documents_are_listed_alike_with_parts_or_without(tmp_path: Path):
+    """Given plain documents, documents with parts, and a parts directory left by an interrupted
+    save, then document_names lists each document once and nothing else."""
+    RecordStore(tmp_path).save_document("run", {"seed": 7})
+    store = blob_store(tmp_path)
+    store.save_document("checkpoints/12", CHECKPOINT)
+    store.save_document("resumes/1", {"checkpoint": None})
+    orphan = tmp_path / "documents" / "checkpoints%2F20.parts"
+    orphan.mkdir()
+    (orphan / "0-00000000.bin").write_bytes(BLOB)
+    assert store.document_names() == ("checkpoints/12", "resumes/1", "run")
+    assert RecordStore(tmp_path).document_names() == store.document_names()
+
+
+def test_records_and_collections_have_no_parts(tmp_path: Path):
+    """Given a codec with the document methods, when a record and a collection are written, then
+    they are encoded with encode, bytes inline, in one file each, and the store stays version 1."""
+    store = blob_store(tmp_path)
+    record = digit_pad_record()  # its header's metadata holds bytes
+    store.write(record)
+    book = NumberBook()
+    collections = Collections(book)
+    saved = collections.build("validation", sampler=UniformSampler(source=book), size=2, seed=1)
+    store.save_collection(collections, "validation")
+
+    assert store.read("pad-1") == record
+    assert store.load_collections(book).get("validation") == saved
+    assert '"__bytes__"' in (tmp_path / "records" / "pad-1.jsonl").read_text()
+    assert sorted(files(tmp_path)) == ["manifest.json", "pad-1.jsonl", "validation.jsonl"]
+    assert version(tmp_path) == 1
+
+
+def test_any_document_name_is_safe_with_parts(tmp_path: Path):
+    """Given document names with characters a file name cannot hold, when each is saved with a
+    part, then each reads back, under its own name."""
+    store = blob_store(tmp_path)
+    names = ("run/1:a", "épisode 2", "..", "CON", "a.parts")
+    for name in names:
+        store.save_document(name, {"name": name, "weights": name.encode()})
+    assert store.document_names() == tuple(sorted(names))
+    for name in names:
+        assert store.load_document(name) == {"name": name, "weights": name.encode()}

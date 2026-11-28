@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import textwrap
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ from ssapling.models import registry as models
 from ssapling.tasks import registry as tasks
 from ssapling.train import RunContext, Runner
 from ssapling.train.context import derive_seed
+from tests.fixtures.collators import register_components
 from tests.fixtures.environments import DigitPadEnv
 from tests.fixtures.models import Apprentice, Fragile
 from tests.fixtures.tasks import AdditionTask
@@ -349,6 +351,39 @@ def test_resuming_refuses_a_component_that_saved_its_state_but_cannot_restore_it
         run(Runner(CURRICULUM, addition(Fragile(fail_at=5)), seed=7, output=output))
     with pytest.raises(TypeError, match="'model' saved its state, but has no restore_state"):
         run(Runner.resume(output, components=addition(Amnesiac())))
+
+
+class Weighted(Fragile):
+    """An apprentice whose state holds bytes, as a model's weights are."""
+
+    def export_state(self) -> dict[str, Any]:
+        return {"updates": self.updates, "weights": bytes(range(self.updates))}
+
+    def restore_state(self, state: Mapping[str, Any]) -> None:
+        self.updates, self.weights = state["updates"], state["weights"]
+
+
+def test_a_run_resumes_from_a_checkpoint_whose_bytes_are_kept_as_parts(tmp_path: Path):
+    """Given a store whose codec keeps a document's bytes in binary parts, when a run checkpoints
+    into it, fails and is resumed, then the checkpoint's bytes are in a part file, the model gets
+    its state back from it, and the run ends as one that never stopped."""
+    register_components()  # registers the "blobs" codec
+    never_stopped = run(Runner(CURRICULUM, addition(), seed=7, output=tmp_path / "whole"))
+
+    output = RecordStore(tmp_path / "broken", codec="blobs")
+    with pytest.raises(RuntimeError, match="the machine went down"):
+        run(Runner(CURRICULUM, addition(Weighted(fail_at=5)), seed=7, output=output))
+    model = Weighted(fail_at=99)
+    resumed = run(Runner.resume(output, components=addition(model)))
+
+    assert output.load_document("resumes/1") == {"checkpoint": "checkpoints/11"}
+    saved = output.load_document("checkpoints/11")["components"]["model"]
+    assert saved == {"updates": saved["updates"], "weights": bytes(range(saved["updates"]))}
+    (part,) = (tmp_path / "broken" / "documents" / "checkpoints%2F11.parts").iterdir()
+    assert part.read_bytes() == saved["weights"]
+    assert model.weights == saved["weights"]  # what restore_state was given
+    assert resumed.counters == never_stopped.counters
+    assert resumed.values == never_stopped.values
 
 
 def test_the_running_time_carries_on_across_a_resumption():
