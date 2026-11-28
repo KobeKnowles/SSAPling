@@ -7,6 +7,6 @@ downstream projects. Each package area is described in its own ``__init__``.
 
 from .core.errors import SSAPlingError
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = ["SSAPlingError", "__version__"]

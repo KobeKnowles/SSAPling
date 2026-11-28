@@ -7,6 +7,8 @@ change the public interface; every such change is listed here.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
 ### Added
 
 - **Binary parts in documents** (`ssapling.data`): a codec with the
@@ -83,5 +85,6 @@ The first release. Every area is built, tested and documented.
 - `examples/arithmetic/`: a complete small project, in which a learner learns
   addition from a tutor.
 
-[Unreleased]: https://github.com/KobeKnowles/SSAPling/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/KobeKnowles/SSAPling/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/KobeKnowles/SSAPling/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/KobeKnowles/SSAPling/releases/tag/v0.1.0
